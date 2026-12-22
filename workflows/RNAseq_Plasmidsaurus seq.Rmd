@@ -1,0 +1,329 @@
+---
+title: "Plasmidsaurus RNA-seq processing and analysis"
+author: "Irma Laas"
+date: "2026-12-16"
+output: html_document
+---
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Load packages
+
+```{r}
+library(GenomicAlignments)
+library(Rfastp)
+library(Rsubread)
+library(Rsamtools)
+library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+library(DESeq2)
+library(rtracklayer)
+library(magrittr)
+```
+
+# Set up files and directories
+
+```{r}
+project_folder <- paste0(
+  "C:/Users/irmala/OneDrive - Tallinna Tehnikaülikool/",
+  "PhD/04_Data&Analysis/01_Project_H3K27me3 accumulation/",
+  "EzNd_RR_RNAseq"
+)
+
+fastq_folder <- file.path(project_folder, "G9SMNB_fastq")
+reference_folder <- file.path(project_folder, "reference_mm10")
+
+metadata_file <- file.path(project_folder, "sample_metadata.csv")
+id_to_symbol_file <- file.path(project_folder, "mm10_id_to_symbol.csv")
+```
+
+# Load sample information
+
+```{r}
+sample_metadata <- read.csv(
+  metadata_file,
+  stringsAsFactors = FALSE
+)
+
+sample_metadata[, c("sample_id", "sex", "genotype")]
+```
+
+# Quality control, trimming and mapping
+
+```{r}
+for (i in seq_len(nrow(sample_metadata))) {
+
+  sample_id <- sample_metadata$sample_id[i]
+  input_fastq <- sample_metadata$fastq[i]
+
+  sample_folder <- file.path(
+    project_folder,
+    paste0(sample_id, "_full_analysis")
+  )
+
+  dir.create(sample_folder, showWarnings = FALSE)
+
+  trimmed_prefix <- file.path(
+    sample_folder,
+    paste0(sample_id, "_trimmed")
+  )
+
+  qc_report <- rfastp(
+    read1 = input_fastq,
+    outputFastq = trimmed_prefix
+  )
+}
+```
+
+# Mapping to reference genome
+
+```{r}
+samplelist <- sample_metadata$sample_id
+ref_genome <- file.path(reference_folder, "mm10_mainchrs")
+
+for (i in seq_along(samplelist)) {
+
+  sample <- samplelist[i]
+  sample_folder <- file.path(
+    project_folder,
+    paste0(sample, "_full_analysis")
+  )
+
+  # Align to the reference genome
+  mapping_report <- subjunc(
+    index = ref_genome,
+    readfile1 = file.path(sample_folder, paste0(sample, "_trimmed_R1.fastq.gz")),
+    output_format = "BAM",
+    output_file = file.path(sample_folder, paste0(sample, "_mapped.bam")),
+    phredOffset = 33,
+    nthreads = 8,
+    unique = TRUE,
+    useAnnotation = TRUE,
+    annot.inbuilt = "mm10"
+  )
+
+  # Save mapping report
+  write.csv(
+    mapping_report,
+    file.path(sample_folder, paste0(sample, "_mapping_report.csv"))
+  )
+
+  # Sort and index the BAM
+  sortBam(
+    file = file.path(sample_folder, paste0(sample, "_mapped.bam")),
+    destination = file.path(sample_folder, paste0(sample, "_mapped_sorted"))
+  )
+
+  indexBam(file.path(sample_folder, paste0(sample, "_mapped_sorted.bam")))
+}
+```
+
+# UMI-based deduplication
+
+The mapped and sorted BAM files were deduplicated using UMIcollapse 1.1.0 in Ubuntu/WSL. UMIs were read from the end of the read names, after an underscore. Directional clustering and the two-pass option were used.
+
+```{bash umicollapse}
+# Activate the conda environment
+conda activate rnaseq-umi
+
+# Project folder as seen from Ubuntu/WSL
+project_folder="/mnt/c/Users/irmala/OneDrive - Tallinna Tehnikaülikool/PhD/04_Data&Analysis/01_Project_H3K27me3 accumulation/EzNd_RR_RNAseq"
+
+for number in {124..135}; do
+  sample="CRB${number}"
+  folder="$project_folder/${sample}_full_analysis"
+  input="$folder/${sample}_mapped_sorted.bam"
+  output="$folder/${sample}_deduplicated.bam"
+  log="$folder/${sample}_umicollapse.log"
+
+  if [ ! -f "$input" ]; then
+    echo "Stopping: input BAM not found for $sample."
+    break
+  fi
+
+  if [ -e "$output" ] || [ -e "$log" ]; then
+    echo "Stopping: output or log already exists for $sample."
+    break
+  fi
+
+  echo "Starting $sample"
+
+  umicollapse bam \
+    -i "$input" \
+    -o "$output" \
+    --umi-sep _ \
+    --algo dir \
+    --two-pass \
+    > "$log" 2>&1
+
+  if [ $? -ne 0 ]; then
+    echo "UMIcollapse failed for $sample. Check: $log"
+    break
+  fi
+
+  echo "Finished $sample"
+done
+```
+
+# Sort deduplicated BAMs and count reads over genes
+
+```{r}
+# Get annotated exons grouped by gene
+mm10_exons <- exonsBy(
+  TxDb.Mmusculus.UCSC.mm10.knownGene,
+  by = "gene"
+)
+
+samplelist <- sample_metadata$sample_id
+
+for (i in seq_along(samplelist)) {
+
+  sample <- samplelist[i]
+  sample_folder <- file.path(project_folder, paste0(sample, "_full_analysis"))
+  sorted_prefix <- file.path(sample_folder, paste0(sample, "_deduplicated_sorted"))
+
+  # Sort and index the deduplicated BAM
+  sortBam(
+    file = file.path(sample_folder, paste0(sample, "_deduplicated.bam")),
+    destination = sorted_prefix
+  )
+
+  sorted_bam <- paste0(sorted_prefix, ".bam")
+  indexBam(sorted_bam)
+
+  # Count reads over genes
+  exon_counts <- summarizeOverlaps(
+    features = mm10_exons,
+    reads = sorted_bam,
+    mode = "Union",
+    singleEnd = TRUE,
+    ignore.strand = FALSE
+  )
+
+  # Save the sample's counts
+  count_values <- assay(exon_counts)
+
+  counts_table <- data.frame(
+    gene_id = rownames(count_values),
+    count = as.integer(count_values[, 1])
+  )
+
+  names(counts_table)[2] <- sample
+
+  write.csv(
+    counts_table,
+    file = file.path(sample_folder, paste0(sample, "_gene_counts.csv")),
+    row.names = FALSE
+  )
+}
+```
+
+# Combine gene counts into a matrix
+
+```{r}
+samplelist <- sample_metadata$sample_id
+
+# Read each sample's count file
+count_tables <- lapply(samplelist, function(sample) {
+  read.csv(file.path(
+    project_folder,
+    paste0(sample, "_full_analysis"),
+    paste0(sample, "_gene_counts.csv")
+  ))
+})
+
+# Check that the gene IDs match across files
+stopifnot(all(vapply(count_tables, function(x) {
+  identical(as.character(x$gene_id), as.character(count_tables[[1]]$gene_id))
+}, logical(1))))
+
+# Combine and label the count columns
+count_matrix <- do.call(cbind, lapply(count_tables, function(x) x[[2]]))
+rownames(count_matrix) <- as.character(count_tables[[1]]$gene_id)
+colnames(count_matrix) <- samplelist
+
+# Save the matrix
+write.table(count_matrix, file.path(project_folder, "counts.csv"))
+```
+
+# Differential gene expression analysis with DESeq2
+
+## Load the count matrix and sample information
+
+```{r}
+count_matrix <- as.matrix(
+  read.table(
+    file.path(project_folder, "counts.csv"),
+    header = TRUE,
+    row.names = 1,
+    check.names = FALSE
+  )
+)
+
+metadata <- read.csv(
+  metadata_file,
+  stringsAsFactors = FALSE
+)
+
+# Match metadata rows to count-matrix columns
+metadata <- metadata[
+  match(colnames(count_matrix), metadata$sample_id),
+]
+
+stopifnot(
+  identical(metadata$sample_id, colnames(count_matrix))
+)
+```
+
+## cKO versus WT
+
+```{r}
+# Select count columns for the samples
+analysis_counts <- count_matrix[
+  ,
+  metadata$sample_id,
+  drop = FALSE
+]
+
+rownames(metadata) <- metadata$sample_id
+
+# Set WT as the reference genotype
+metadata$genotype <- factor(
+  metadata$genotype,
+  levels = c("wt", "cko")
+)
+
+# Prepare and run DESeq2
+dds <- DESeqDataSetFromMatrix(
+  countData = analysis_counts,
+  colData = metadata,
+  design = ~ genotype
+)
+
+dds <- DESeq(dds)
+
+res <- results(
+  dds,
+  contrast = c("genotype", "cko", "wt"),
+  alpha = 0.05
+)
+
+summary(res)
+```
+
+## Add gene symbols and save results
+
+```{r}
+merge(
+  id_to_symbol,
+  as.data.frame(res),
+  by.x = 1,
+  by.y = 0,
+  all.y = TRUE
+) %>%
+  write.csv(
+    file = file.path(project_folder, "cKO_vs_WT.csv"),
+    row.names = FALSE
+  )
+```
